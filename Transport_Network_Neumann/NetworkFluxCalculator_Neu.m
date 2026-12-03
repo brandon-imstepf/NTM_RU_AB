@@ -315,6 +315,40 @@ f_init = @(B, N_i, N_j, idx, lambda1_i, lambda1_j, gamma1_i, gamma1_j, delta_i, 
     + mu_u_L_i .* N_j;
 
 % =========================================================================
+% SECTION 5b: Parfor-safe twin of the compartment chain (restored parfor, 2026-12-03)
+%
+% ode_ss_n / ode_ss_axon above are NESTED functions (they share this function's
+% workspace, which is how they read term_log/ip.Results.* without receiving them
+% as arguments) -- and MATLAB's parfor cannot call nested functions from its loop
+% body at all, regardless of debug_terms' runtime value. So this is a second,
+% fully self-contained copy of the same chain, built on ode_ss_n_pf/ode_ss_axon_pf
+% (true LOCAL functions at the end of this file, taking every quantity as an
+% explicit argument, with no term_log capture). Mathematically identical to the
+% original chain; used only when debug_terms=false (see SECTION 8 below).
+% =========================================================================
+n_ss_presyn_pf = @(B, N_i, idx, mu_r_0_i, mu_u_0_i) ode15s(@(x, n) ode_ss_n_pf(x, B, n, diff_n, N_i, mu_r_0_i, mu_u_0_i, idx, int_F_edge), ...
+                                      [0, L1_new], n0(B), options);
+n_ss_presyn_pf = @(B, N_i, idx, mu_r_0_i, mu_u_0_i, x) deval(n_ss_presyn_pf(B, N_i, idx, mu_r_0_i, mu_u_0_i), x);
+
+n_ss_ais_pf = @(B, N_i, idx, lambda1_i, lambda1_j, mu_r_0_i, mu_u_0_i) ...
+    ode15s(@(x, n) ode_ss_n_pf(x, B, n, diff_n * lambda_fun(lambda1_i, lambda1_j, x), N_i, mu_r_0_i, mu_u_0_i, idx, int_F_edge), ...
+           [L1_new, L1_new + L_ais_new], n_ss_presyn_pf(B, N_i, idx, mu_r_0_i, mu_u_0_i, x1), options);
+n_ss_ais_pf = @(B, N_i, idx, lambda1_i, lambda1_j, mu_r_0_i, mu_u_0_i, x) deval(n_ss_ais_pf(B, N_i, idx, lambda1_i, lambda1_j, mu_r_0_i, mu_u_0_i), x);
+
+n_ss_axon_pf = @(B, N_i, idx, lambda1_i, lambda1_j, gamma1_i, gamma1_j, delta_i, delta_j, epsilon_i, epsilon_j, mu_r_0_i, mu_u_0_i) ...
+    ode15s(@(x, n) ode_ss_axon_pf(x, B, gamma1_i, gamma1_j, delta_i, delta_j, epsilon_i, epsilon_j, n, N_i, mu_r_0_i, mu_u_0_i, idx, ...
+                                  int_F_edge, beta_new, ip.Results.gamma2, v_a, v_r, ip.Results.frac, diff_n), ...
+           [L1_new + L_ais_new, L1_new + L_int_new - L_syn_new], ...
+           n_ss_ais_pf(B, N_i, idx, lambda1_i, lambda1_j, mu_r_0_i, mu_u_0_i, x2), options);
+n_ss_axon_pf = @(B, N_i, idx, lambda1_i, lambda1_j, gamma1_i, gamma1_j, delta_i, delta_j, epsilon_i, epsilon_j, mu_r_0_i, mu_u_0_i, x) ...
+    deval(n_ss_axon_pf(B, N_i, idx, lambda1_i, lambda1_j, gamma1_i, gamma1_j, delta_i, delta_j, epsilon_i, epsilon_j, mu_r_0_i, mu_u_0_i), x);
+
+f_init_pf = @(B, N_i, N_j, idx, lambda1_i, lambda1_j, gamma1_i, gamma1_j, delta_i, delta_j, epsilon_i, epsilon_j, mu_r_0_i, mu_u_0_i, mu_r_L_i, mu_u_L_i) ...
+    -mu_r_0_i .* B + mu_u_0_i .* N_i + int_F_edge(x3, idx) ...
+    - mu_r_L_i .* n_ss_axon_pf(B, N_i, idx, lambda1_i, lambda1_j, gamma1_i, gamma1_j, delta_i, delta_j, epsilon_i, epsilon_j, mu_r_0_i, mu_u_0_i, x3) ...
+    + mu_u_L_i .* N_j;
+
+% =========================================================================
 % SECTION 6: Sub-set the adjacency matrix to the selected brain region group
 %
 % The full mouse atlas has 426 regions, but we may only model a subset
@@ -410,152 +444,233 @@ assert(numel(epsilon_xL) == nroi, 'epsilon_xL length does not match nroi'); % rw
 % accumulate into temp arrays and then unpack below.
 % =========================================================================
 
-% >>> DEBUG-ONLY BLOCK (axon stiffness investigation) - DELETE WHEN DONE <<<
-% Switched from parfor to a plain for-loop, and added the try/catch + term_log
-% below, so ode_ss_axon's intermediate terms can be captured even when the
-% shooting solve crashes. To restore the production version: delete this
-% block down through the two other "<<< END DEBUG-ONLY BLOCK >>>" markers
-% (one around the catch below, one inside ode_ss_axon), restore the plain
-% "if ~isempty(tau_x0_i) ... end" without the surrounding try/catch, and
-% uncomment the parfor line.
-%parfor i = 1:nroi % UNCOMMENT ME AFTER DEBUGGING!!!!
-fprintf("CURRENTLY DEBUGGING. THIS IS NOT A SERIOUS RUN.\n")
-fprintf("Solving using %s.\n",solverToggle)
-term_log = struct('region_i',{}, 'call',{}, 'x',{}, 'n',{}, 'B',{}, 'gamma1',{}, ...
-    'epsilon',{}, 'delta',{}, 'R',{}, 'one_minus_R',{}, 'v_eff',{}, ...
-    'nprime',{}, 'mu_r_term',{}, 'mu_u_term',{}, 'source',{});
-% <<< END DEBUG-ONLY BLOCK >>>
+% Restored parfor, 2026-12-03: debug_terms now picks which of two equivalent
+% bodies runs. debug_terms=true -> serial for-loop + try/catch + term_log
+% (unchanged from the debugging detour, kept intact for when you need to
+% capture ode_ss_axon's intermediate terms on a crash). debug_terms=false
+% (the production default) -> parfor over the parfor-safe (non-nested) twin
+% chain defined in SECTION 5b, restoring the original 92f7e2c architecture.
+if ip.Results.debug_terms
+    fprintf("CURRENTLY DEBUGGING. THIS IS NOT A SERIOUS RUN.\n")
+    fprintf("Solving using %s.\n",solverToggle)
+    term_log = struct('region_i',{}, 'call',{}, 'x',{}, 'n',{}, 'B',{}, 'gamma1',{}, ...
+        'epsilon',{}, 'delta',{}, 'R',{}, 'one_minus_R',{}, 'v_eff',{}, ...
+        'nprime',{}, 'mu_r_term',{}, 'mu_u_term',{}, 'source',{});
 
-for i = 1:nroi
-    try
-
-    % ------------------------------------------------------------------
-    % Identify which source regions j are connected to target i.
-    % Adj_in is a logical column vector: Adj_in(j) = true if j→i exists.
-    % ------------------------------------------------------------------
-    Adj_in = logical(Adj(:, i));  % [nroi x 1] logical
-
-    % Replicate the scalar target-end quantities to match the number of sources
-    tau_xL_i       = repmat(tau_xL(i),       length(Adj_in), 1);
-    idx_netw_xL_i  = repmat(idx_netw_xL(i),  length(Adj_in), 1);
-    gamma1_xL_i    = repmat(gamma1_xL(i),    length(Adj_in), 1);
-    lambda1_xL_i   = repmat(lambda1_xL(i),   length(Adj_in), 1);
-    delta_xL_i     = repmat(delta_xL(i),     length(Adj_in), 1);
-    epsilon_xL_i   = repmat(epsilon_xL(i),   length(Adj_in), 1);
-    mu_r_L_i       = repmat(mu_r_L(i),       length(Adj_in), 1);
-    mu_u_L_i       = repmat(mu_u_L(i),       length(Adj_in), 1);
-
-    % Apply the adjacency mask: keep only entries where j is connected to i
-    i_app = Adj_in;  % indices of active source regions for this target i
-
-    tau_x0_i      = tau_x0(i_app, i);      % source-end tau for active edges
-    tau_xL_i      = tau_xL_i(i_app);        % target-end tau (scalar broadcast)
-    idx_netw_x0_i = idx_netw_x0(i_app);     % is source seeded?
-    idx_netw_xL_i = idx_netw_xL_i(i_app);   % is target seeded?
-    gamma1_x0_i   = gamma1_x0(i_app, i);   % aggregation rate at source
-    gamma1_xL_i   = gamma1_xL_i(i_app);     % aggregation rate at target
-    lambda1_x0_i  = lambda1_x0(i_app, i);  % AIS permeability at source
-    lambda1_xL_i  = lambda1_xL_i(i_app);    % AIS permeability at target
-    delta_x0_i    = delta_x0(i_app, i);
-    delta_xL_i    = delta_xL_i(i_app);
-    epsilon_x0_i  = epsilon_x0(i_app,i);
-    epsilon_xL_i  = epsilon_xL_i(i_app);
-    mu_r_L_i      = mu_r_L_i(i_app);
-    mu_u_L_i      = mu_u_L_i(i_app);
-    mu_r_0_i      = mu_r_0(i_app, i);
-    mu_u_0_i      = mu_u_0(i_app, i);
-
-    assert(numel(mu_r_0_i) == sum(i_app), 'mu_r_0_i length mismatch vs i_app'); % rwk_debug
-    assert(numel(mu_r_L_i) == sum(i_app), 'mu_r_L_i length mismatch vs i_app'); % rwk_debug
-
-    if ~isempty(tau_x0_i) % skip if region i has no incoming connections
-        % idx_netw: edge is "active" if EITHER endpoint has seeded tau.
-        % This controls whether F_edge (distributed source) is applied.
-        idx_netw = logical(idx_netw_x0_i + idx_netw_xL_i);
-
-        % Build the shooting residual for all source regions simultaneously
-        fun_ss = @(B) f_init(B, tau_x0_i, tau_xL_i, idx_netw, ...
-            lambda1_x0_i, lambda1_xL_i, gamma1_x0_i, gamma1_xL_i, ...
-            delta_x0_i, delta_xL_i, epsilon_x0_i, epsilon_xL_i,mu_r_0_i,mu_u_0_i,mu_r_L_i,mu_u_L_i);
-
-        % Warm-start from the previous step's n(0) values (+ tiny perturbation)
-        f0 = f_ss0(i_app, i) + 1e-7;
-
-        switch lower(ip.Results.solver)
-            case 'fsolve'
-                options_fsolve = optimset('TolFun', ip.Results.fsolvetol, 'Display', 'off');
-                n_ss0_temp = fsolve(fun_ss, f0, options_fsolve);
-            case 'lsqnonlin'
-                options_lsq = optimoptions('lsqnonlin', 'FunctionTolerance', ip.Results.fsolvetol, 'Display', 'off');
-                % constrained to n(0) >= 0 (n is a density -- never physically negative).
-                lb = zeros(size(f0));
-                n_ss0_temp = lsqnonlin(fun_ss, f0, lb, [], options_lsq);
-        end
+    for i = 1:nroi
+        try
 
         % ------------------------------------------------------------------
-        % Pack results into full-nroi arrays (zero for inactive edges).
-        % We write to temp arrays here because parfor cannot directly update
-        % slices of n_ss0_dict(i,:) where i_app selects non-contiguous rows.
+        % Identify which source regions j are connected to target i.
+        % Adj_in is a logical column vector: Adj_in(j) = true if j→i exists.
         % ------------------------------------------------------------------
-        temp_n_ss0_arr = zeros(nroi, 1);
-        temp_n_ss0_arr(i_app) = n_ss0_temp;
-        n_ss0_dict(i, :) = temp_n_ss0_arr;
+        Adj_in = logical(Adj(:, i));  % [nroi x 1] logical
 
-        % Shooting residual (should be ~machine epsilon if converged)
-        res_temp = fun_ss(n_ss0_temp);
-        temp_res_arr = zeros(nroi, 1);
-        temp_res_arr(i_app) = res_temp;
-        res_dict(i, :) = temp_res_arr;
+        % Replicate the scalar target-end quantities to match the number of sources
+        tau_xL_i       = repmat(tau_xL(i),       length(Adj_in), 1);
+        idx_netw_xL_i  = repmat(idx_netw_xL(i),  length(Adj_in), 1);
+        gamma1_xL_i    = repmat(gamma1_xL(i),    length(Adj_in), 1);
+        lambda1_xL_i   = repmat(lambda1_xL(i),   length(Adj_in), 1);
+        delta_xL_i     = repmat(delta_xL(i),     length(Adj_in), 1);
+        epsilon_xL_i   = repmat(epsilon_xL(i),   length(Adj_in), 1);
+        mu_r_L_i       = repmat(mu_r_L(i),       length(Adj_in), 1);
+        mu_u_L_i       = repmat(mu_u_L(i),       length(Adj_in), 1);
 
-        % Distributed source on each active edge:
-        %   F_source_edge = int_F_edge(x3) = F_edge_0 * (x3 - x0)
-        F_source_edge_temp = int_F_edge(x3, idx_netw);
-        temp_F_source = zeros(nroi, 1);
-        temp_F_source(i_app) = F_source_edge_temp;
-        F_source_edge_dict(i, :) = temp_F_source;
+        % Apply the adjacency mask: keep only entries where j is connected to i
+        i_app = Adj_in;  % indices of active source regions for this target i
 
-        % ------------------------------------------------------------------
-        % Flux at x=0 (soma end of source region j):
-        %   J_0 = -mu_r_0 * n(0) + mu_u_0 * N_source
-        % Positive J_0 → net tau flow from source node INTO the axon.
-        % ------------------------------------------------------------------
-        netflux_0_temp = -mu_r_0_i .* n_ss0_temp + mu_u_0_i .* tau_x0_i;
-        temp_netflux_0 = zeros(nroi, 1);
-        temp_netflux_0(i_app) = netflux_0_temp;
-        network_flux_0_dict(i, :) = temp_netflux_0;
+        tau_x0_i      = tau_x0(i_app, i);      % source-end tau for active edges
+        tau_xL_i      = tau_xL_i(i_app);        % target-end tau (scalar broadcast)
+        idx_netw_x0_i = idx_netw_x0(i_app);     % is source seeded?
+        idx_netw_xL_i = idx_netw_xL_i(i_app);   % is target seeded?
+        gamma1_x0_i   = gamma1_x0(i_app, i);   % aggregation rate at source
+        gamma1_xL_i   = gamma1_xL_i(i_app);     % aggregation rate at target
+        lambda1_x0_i  = lambda1_x0(i_app, i);  % AIS permeability at source
+        lambda1_xL_i  = lambda1_xL_i(i_app);    % AIS permeability at target
+        delta_x0_i    = delta_x0(i_app, i);
+        delta_xL_i    = delta_xL_i(i_app);
+        epsilon_x0_i  = epsilon_x0(i_app,i);
+        epsilon_xL_i  = epsilon_xL_i(i_app);
+        mu_r_L_i      = mu_r_L_i(i_app);
+        mu_u_L_i      = mu_u_L_i(i_app);
+        mu_r_0_i      = mu_r_0(i_app, i);
+        mu_u_0_i      = mu_u_0(i_app, i);
 
-        % ------------------------------------------------------------------
-        % Flux at x=L (synapse end → arriving at target region i):
-        %   J_L = mu_r_L * n(x3) - mu_u_L * N_target
-        % Positive J_L → net tau delivery from axon INTO target node.
-        % n(x3) is evaluated by re-integrating the full axon ODE with
-        % the just-solved n(0) = n_ss0_temp.
-        % ------------------------------------------------------------------
-        netflux_L_temp = mu_r_L_i .* n_ss_axon(n_ss0_temp, tau_x0_i, idx_netw, ...
-                                               lambda1_x0_i, lambda1_xL_i, ...
-                                               gamma1_x0_i, gamma1_xL_i, ...
-                                               delta_x0_i, delta_xL_i, ...
-                                               epsilon_x0_i, epsilon_xL_i, ...
-                                               mu_r_0_i, mu_u_0_i, x3) ...
-                         - mu_u_L_i .* tau_xL_i;
-        temp_netflux_L = zeros(nroi, 1);
-        temp_netflux_L(i_app) = netflux_L_temp;
-        network_flux_L_dict(i, :) = temp_netflux_L;
+        assert(numel(mu_r_0_i) == sum(i_app), 'mu_r_0_i length mismatch vs i_app'); % rwk_debug
+        assert(numel(mu_r_L_i) == sum(i_app), 'mu_r_L_i length mismatch vs i_app'); % rwk_debug
 
-    end  % closes "if ~isempty(tau_x0_i)" -- KEEP this end when the debug block below is removed
+        if ~isempty(tau_x0_i) % skip if region i has no incoming connections
+            % idx_netw: edge is "active" if EITHER endpoint has seeded tau.
+            % This controls whether F_edge (distributed source) is applied.
+            idx_netw = logical(idx_netw_x0_i + idx_netw_xL_i);
 
-    % >>> DEBUG-ONLY BLOCK (axon stiffness investigation) - DELETE WHEN DONE <<<
-    catch ME
-        if ip.Results.debug_terms
+            % Build the shooting residual for all source regions simultaneously
+            fun_ss = @(B) f_init(B, tau_x0_i, tau_xL_i, idx_netw, ...
+                lambda1_x0_i, lambda1_xL_i, gamma1_x0_i, gamma1_xL_i, ...
+                delta_x0_i, delta_xL_i, epsilon_x0_i, epsilon_xL_i,mu_r_0_i,mu_u_0_i,mu_r_L_i,mu_u_L_i);
+
+            % Warm-start from the previous step's n(0) values (+ tiny perturbation)
+            f0 = f_ss0(i_app, i) + 1e-7;
+
+            switch lower(ip.Results.solver)
+                case 'fsolve'
+                    options_fsolve = optimset('TolFun', ip.Results.fsolvetol, 'Display', 'off');
+                    n_ss0_temp = fsolve(fun_ss, f0, options_fsolve);
+                case 'lsqnonlin'
+                    options_lsq = optimoptions('lsqnonlin', 'FunctionTolerance', ip.Results.fsolvetol, 'Display', 'off');
+                    % constrained to n(0) >= 0 (n is a density -- never physically negative).
+                    lb = zeros(size(f0));
+                    n_ss0_temp = lsqnonlin(fun_ss, f0, lb, [], options_lsq);
+            end
+
+            % ------------------------------------------------------------------
+            % Pack results into full-nroi arrays (zero for inactive edges).
+            % We write to temp arrays here because parfor cannot directly update
+            % slices of n_ss0_dict(i,:) where i_app selects non-contiguous rows.
+            % ------------------------------------------------------------------
+            temp_n_ss0_arr = zeros(nroi, 1);
+            temp_n_ss0_arr(i_app) = n_ss0_temp;
+            n_ss0_dict(i, :) = temp_n_ss0_arr;
+
+            % Shooting residual (should be ~machine epsilon if converged)
+            res_temp = fun_ss(n_ss0_temp);
+            temp_res_arr = zeros(nroi, 1);
+            temp_res_arr(i_app) = res_temp;
+            res_dict(i, :) = temp_res_arr;
+
+            % Distributed source on each active edge:
+            %   F_source_edge = int_F_edge(x3) = F_edge_0 * (x3 - x0)
+            F_source_edge_temp = int_F_edge(x3, idx_netw);
+            temp_F_source = zeros(nroi, 1);
+            temp_F_source(i_app) = F_source_edge_temp;
+            F_source_edge_dict(i, :) = temp_F_source;
+
+            % ------------------------------------------------------------------
+            % Flux at x=0 (soma end of source region j):
+            %   J_0 = -mu_r_0 * n(0) + mu_u_0 * N_source
+            % Positive J_0 → net tau flow from source node INTO the axon.
+            % ------------------------------------------------------------------
+            netflux_0_temp = -mu_r_0_i .* n_ss0_temp + mu_u_0_i .* tau_x0_i;
+            temp_netflux_0 = zeros(nroi, 1);
+            temp_netflux_0(i_app) = netflux_0_temp;
+            network_flux_0_dict(i, :) = temp_netflux_0;
+
+            % ------------------------------------------------------------------
+            % Flux at x=L (synapse end → arriving at target region i):
+            %   J_L = mu_r_L * n(x3) - mu_u_L * N_target
+            % Positive J_L → net tau delivery from axon INTO target node.
+            % n(x3) is evaluated by re-integrating the full axon ODE with
+            % the just-solved n(0) = n_ss0_temp.
+            % ------------------------------------------------------------------
+            netflux_L_temp = mu_r_L_i .* n_ss_axon(n_ss0_temp, tau_x0_i, idx_netw, ...
+                                                   lambda1_x0_i, lambda1_xL_i, ...
+                                                   gamma1_x0_i, gamma1_xL_i, ...
+                                                   delta_x0_i, delta_xL_i, ...
+                                                   epsilon_x0_i, epsilon_xL_i, ...
+                                                   mu_r_0_i, mu_u_0_i, x3) ...
+                             - mu_u_L_i .* tau_xL_i;
+            temp_netflux_L = zeros(nroi, 1);
+            temp_netflux_L(i_app) = netflux_L_temp;
+            network_flux_L_dict(i, :) = temp_netflux_L;
+
+        end  % closes "if ~isempty(tau_x0_i)"
+
+        catch ME
             logfile = sprintf('axon_debug_log_region%d_%s.mat', i, datestr(now,'yyyymmdd_HHMMSS'));
             save(logfile, 'term_log', 'i');
             fprintf('Debug term log saved to %s (%d RHS evaluations recorded)\n', logfile, numel(term_log));
+            rethrow(ME);
         end
-        rethrow(ME);
-    end
-    % <<< END DEBUG-ONLY BLOCK >>>
-end  % for loop over target regions i
-%end  % parfor over target regions i
+    end  % for loop over target regions i
+
+else
+    % Production path: parfor over the parfor-safe twin chain (f_init_pf /
+    % n_ss_axon_pf, from SECTION 5b) -- no try/catch, no term_log, since
+    % neither is parfor-legal. Identical numerics to the debug_terms=true
+    % path above; verify this with a direct comparison before trusting it
+    % for a real run (see conversation notes, 2026-12-03).
+    parfor i = 1:nroi
+        Adj_in = logical(Adj(:, i));  % [nroi x 1] logical
+
+        tau_xL_i       = repmat(tau_xL(i),       length(Adj_in), 1);
+        idx_netw_xL_i  = repmat(idx_netw_xL(i),  length(Adj_in), 1);
+        gamma1_xL_i    = repmat(gamma1_xL(i),    length(Adj_in), 1);
+        lambda1_xL_i   = repmat(lambda1_xL(i),   length(Adj_in), 1);
+        delta_xL_i     = repmat(delta_xL(i),     length(Adj_in), 1);
+        epsilon_xL_i   = repmat(epsilon_xL(i),   length(Adj_in), 1);
+        mu_r_L_i       = repmat(mu_r_L(i),       length(Adj_in), 1);
+        mu_u_L_i       = repmat(mu_u_L(i),       length(Adj_in), 1);
+
+        i_app = Adj_in;  % indices of active source regions for this target i
+
+        tau_x0_i      = tau_x0(i_app, i);
+        tau_xL_i      = tau_xL_i(i_app);
+        idx_netw_x0_i = idx_netw_x0(i_app);
+        idx_netw_xL_i = idx_netw_xL_i(i_app);
+        gamma1_x0_i   = gamma1_x0(i_app, i);
+        gamma1_xL_i   = gamma1_xL_i(i_app);
+        lambda1_x0_i  = lambda1_x0(i_app, i);
+        lambda1_xL_i  = lambda1_xL_i(i_app);
+        delta_x0_i    = delta_x0(i_app, i);
+        delta_xL_i    = delta_xL_i(i_app);
+        epsilon_x0_i  = epsilon_x0(i_app,i);
+        epsilon_xL_i  = epsilon_xL_i(i_app);
+        mu_r_L_i      = mu_r_L_i(i_app);
+        mu_u_L_i      = mu_u_L_i(i_app);
+        mu_r_0_i      = mu_r_0(i_app, i);
+        mu_u_0_i      = mu_u_0(i_app, i);
+
+        if ~isempty(tau_x0_i)
+            idx_netw = logical(idx_netw_x0_i + idx_netw_xL_i);
+
+            fun_ss = @(B) f_init_pf(B, tau_x0_i, tau_xL_i, idx_netw, ...
+                lambda1_x0_i, lambda1_xL_i, gamma1_x0_i, gamma1_xL_i, ...
+                delta_x0_i, delta_xL_i, epsilon_x0_i, epsilon_xL_i,mu_r_0_i,mu_u_0_i,mu_r_L_i,mu_u_L_i);
+
+            f0 = f_ss0(i_app, i) + 1e-7;
+
+            switch lower(ip.Results.solver)
+                case 'fsolve'
+                    options_fsolve = optimset('TolFun', ip.Results.fsolvetol, 'Display', 'off');
+                    n_ss0_temp = fsolve(fun_ss, f0, options_fsolve);
+                case 'lsqnonlin'
+                    options_lsq = optimoptions('lsqnonlin', 'FunctionTolerance', ip.Results.fsolvetol, 'Display', 'off');
+                    lb = zeros(size(f0));
+                    n_ss0_temp = lsqnonlin(fun_ss, f0, lb, [], options_lsq);
+            end
+
+            temp_n_ss0_arr = zeros(nroi, 1);
+            temp_n_ss0_arr(i_app) = n_ss0_temp;
+            n_ss0_dict(i, :) = temp_n_ss0_arr;
+
+            res_temp = fun_ss(n_ss0_temp);
+            temp_res_arr = zeros(nroi, 1);
+            temp_res_arr(i_app) = res_temp;
+            res_dict(i, :) = temp_res_arr;
+
+            F_source_edge_temp = int_F_edge(x3, idx_netw);
+            temp_F_source = zeros(nroi, 1);
+            temp_F_source(i_app) = F_source_edge_temp;
+            F_source_edge_dict(i, :) = temp_F_source;
+
+            netflux_0_temp = -mu_r_0_i .* n_ss0_temp + mu_u_0_i .* tau_x0_i;
+            temp_netflux_0 = zeros(nroi, 1);
+            temp_netflux_0(i_app) = netflux_0_temp;
+            network_flux_0_dict(i, :) = temp_netflux_0;
+
+            netflux_L_temp = mu_r_L_i .* n_ss_axon_pf(n_ss0_temp, tau_x0_i, idx_netw, ...
+                                                   lambda1_x0_i, lambda1_xL_i, ...
+                                                   gamma1_x0_i, gamma1_xL_i, ...
+                                                   delta_x0_i, delta_xL_i, ...
+                                                   epsilon_x0_i, epsilon_xL_i, ...
+                                                   mu_r_0_i, mu_u_0_i, x3) ...
+                             - mu_u_L_i .* tau_xL_i;
+            temp_netflux_L = zeros(nroi, 1);
+            temp_netflux_L(i_app) = netflux_L_temp;
+            network_flux_L_dict(i, :) = temp_netflux_L;
+        end
+    end  % parfor over target regions i
+end
 
 % =========================================================================
 % SECTION 9: Unpack the parfor results into the output matrices
@@ -661,3 +776,32 @@ res_max = max(abs(res), [], 'all');
     end
 
 end  % NetworkFluxCalculator_Neu
+
+% =========================================================================
+% PARFOR-SAFE LOCAL FUNCTIONS (restored parfor, 2026-12-03)
+%
+% True local (sibling) functions, NOT nested -- they do not share
+% NetworkFluxCalculator_Neu's workspace, so every quantity they need is an
+% explicit argument. This is what makes them legal to call from inside a
+% parfor loop (see SECTION 8). They are mathematically identical twins of
+% the nested ode_ss_n / ode_ss_axon above, with one deliberate omission:
+% no term_log capture, since a growing struct-array accumulator is not a
+% valid parfor-sliced/reduction variable. Use debug_terms=true (the serial
+% for-loop path) when you need that diagnostic capture.
+% =========================================================================
+function nprime = ode_ss_n_pf(x, B, n, D, N_i, mu_r_0_i, mu_u_0_i, idx, int_F_edge)
+nprime = (1./D) .* (mu_r_0_i .* B - mu_u_0_i .* N_i - int_F_edge(x, idx));
+end
+
+function nprime = ode_ss_axon_pf(x, B, gamma1_i, gamma1_j, delta_i, delta_j, epsilon_i, epsilon_j, n, N_i, mu_r_0_i, mu_u_0_i, idx, ...
+                                  int_F_edge, beta_new, gamma2, v_a, v_r, frac, diff_n)
+g = (gamma1_i + gamma1_j) ./ 2;   % gamma1_fun inlined (local functions can't see the anonymous closures above)
+e = (epsilon_i + epsilon_j) ./ 2; % epsilon_fun inlined
+d = (delta_i + delta_j) ./ 2;     % delta_fun inlined
+R = (g .* e .* n.^2) ./ (beta_new - gamma2 .* n);
+v_eff_now = v_a .* (1 + d .* n) .* (1 - R) - v_r;
+src = int_F_edge(x, idx);
+nprime = 1 ./ (frac * diff_n) .* ...
+    ((1 - frac) .* (v_eff_now .* n) + ...
+    mu_r_0_i .* B - mu_u_0_i .* N_i - src);
+end
