@@ -2,7 +2,7 @@
 #SBATCH --job-name=ntm_parfor_check
 #SBATCH --partition=nodes
 #SBATCH --cpus-per-task=4
-#SBATCH --mem=4G
+#SBATCH --mem=32G
 #SBATCH --time=00:30:00
 #SBATCH --output=logs/parfor_check_%j.out
 
