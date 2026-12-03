@@ -7,4 +7,4 @@
 #SBATCH --output=logs/parfor_check_%j.out
 
 cd /home/bimstepf/endor/vault/NTM_RU_AB/Transport_Network_Neumann
-/opt/matlab/r2022b/bin/matlab -nodisplay -nosplash -batch "run('/home/bimstepf/endor/vault/NTM_RU_AB/cluster/R_test_Sweep.m')"
+/opt/matlab/r2022b/bin/matlab -nodisplay -nosplash -batch "addpath('/home/bimstepf/endor/vault/NTM_RU_AB/Transport_Network_Neumann'); run('/home/bimstepf/endor/vault/NTM_RU_AB/cluster/R_test_Sweep.m')"
