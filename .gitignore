@@ -1,3 +1,4 @@
 cluster/*.mat
 cluster/raw_tasks/
+cluster/logs/
 presentation/

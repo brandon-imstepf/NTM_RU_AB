@@ -783,6 +783,17 @@ for h = 1:(nt-1)
     N(:, h+1) = N(:, h+1) + ip.Results.alpha * (t(h+1) - t(h)) * N(:, h);
 
     % ------------------------------------------------------------------
+    % Floor to avoid nonphysical negative tau mass from solver undershoot
+    % near zero (observed ~-1e-5 in regions just beginning to receive
+    % spread, under the 'exp' crowding_fn at high epsilon/kappa).
+    % ------------------------------------------------------------------
+    n_clamped = sum(N(:, h+1) < 1e-8);
+    if n_clamped > 0
+        fprintf('  [clamp] step %d: %d region(s) floored to 1e-8\n', h, n_clamped);
+    end
+    N(:, h+1) = max(N(:, h+1), 1e-8);
+
+    % ------------------------------------------------------------------
     % Compute fluxes at the NEW state N(:,h+1) for use in the next step.
     %
     % N_adj_h1(j,i) = N_j(h+1) * Adj(j,i): tau at source end of each active edge.
